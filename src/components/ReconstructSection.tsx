@@ -30,11 +30,7 @@ import { BeforeAfterSlider } from './BeforeAfterSlider';
 import { AudioPlayerWaveform } from './AudioPlayerWaveform';
 import { inpaintSpaceImage, clearCachedModel } from '../utils/lamaModel';
 import { reconstructSpaceVideo } from '../utils/videoReconstruction';
-import {
-  analyzeAudioDamage,
-  reconstructAudioSignal,
-  encodeWavBlob,
-} from '../utils/audioProcessing';
+import type { ToneRemovalWorkerMessage } from '../utils/toneRemovalWorker';
 import {
   reconstructTextDocument,
   TextReconstructionResult,
@@ -56,7 +52,8 @@ import {
   HistoryItem,
   FrameDamageRecord,
   VideoMetrics,
-  AudioMetrics,
+  VideoAiAnalysis,
+  AudioToneRemovalResult,
   TextRestorationItem,
 } from '../types';
 
@@ -98,7 +95,9 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
   const [selectedFrameIndex, setSelectedFrameIndex] = useState<number>(0);
   const [damagedFramesList, setDamagedFramesList] = useState<FrameDamageRecord[]>([]);
   const [videoMetrics, setVideoMetrics] = useState<VideoMetrics | null>(null);
+  const [videoAiAnalysis, setVideoAiAnalysis] = useState<VideoAiAnalysis | null>(null);
   const [videoLimitations, setVideoLimitations] = useState<string[]>([]);
+  const [videoMethodUsed, setVideoMethodUsed] = useState<string>('');
   const [videoStatus, setVideoStatus] = useState<string>('');
   const videoInputRef = useRef<HTMLInputElement | null>(null);
   const damagedVideoRef = useRef<HTMLVideoElement | null>(null);
@@ -111,14 +110,14 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
   const [audioOriginalBlob, setAudioOriginalBlob] = useState<Blob | null>(null);
   const [audioResultBlob, setAudioResultBlob] = useState<Blob | null>(null);
   const [audioMp3Blob, setAudioMp3Blob] = useState<Blob | null>(null);
-  const [audioMetrics, setAudioMetrics] = useState<AudioMetrics | null>(null);
+  const [audioToneReport, setAudioToneReport] = useState<AudioToneRemovalResult | null>(null);
+  const [audioSharedMaxPeak, setAudioSharedMaxPeak] = useState<number | undefined>(undefined);
   const [audioLoading, setAudioLoading] = useState<boolean>(false);
   const [audioProgress, setAudioProgress] = useState<number>(0);
   const [audioStatusText, setAudioStatusText] = useState<string>('');
   const [audioError, setAudioError] = useState<string | null>(null);
-  const [audioDownloadWavUrl, setAudioDownloadWavUrl] = useState<string | null>(null);
-  const [audioDownloadMp3Url, setAudioDownloadMp3Url] = useState<string | null>(null);
   const audioInputRef = useRef<HTMLInputElement | null>(null);
+  const audioWorkerRef = useRef<Worker | null>(null);
 
   // -------------------------------------------------------------
   // TEXT STATE
@@ -269,6 +268,7 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
     setDamageOverlayUrl(null);
     setDamagedFramesList([]);
     setVideoMetrics(null);
+    setVideoAiAnalysis(null);
     setSelectedFrameIndex(0);
     const url = URL.createObjectURL(file);
     setVideoOriginalUrl(url);
@@ -315,6 +315,7 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
     setDamageOverlayUrl(null);
     setDamagedFramesList([]);
     setVideoMetrics(null);
+    setVideoAiAnalysis(null);
     setVideoError(null);
     setBothVideosPlaying(false);
     setSelectedFrameIndex(0);
@@ -351,31 +352,38 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
             setVideoProgress(80);
             setVideoStatusText('Finalizing synchronized H.264 MP4 export...');
 
-            const mp4Res = await fetch(data.mp4DownloadUrl);
+            const [mp4Res, overlayRes] = await Promise.all([
+              fetch(data.mp4DownloadUrl),
+              data.overlayMp4DownloadUrl ? fetch(data.overlayMp4DownloadUrl).catch(() => null) : Promise.resolve(null),
+            ]);
+
             if (mp4Res.ok) {
               const mp4Blob = await mp4Res.blob();
               const mp4Url = URL.createObjectURL(mp4Blob);
+              const framesList: FrameDamageRecord[] = data.damaged_frames_list || [];
+
+              if (overlayRes && overlayRes.ok) {
+                const overlayBlob = await overlayRes.blob();
+                setDamageOverlayUrl(URL.createObjectURL(overlayBlob));
+              }
 
               setVideoResultUrl(mp4Url);
               setVideoResultBlob(mp4Blob);
-              setDamagedFramesList(data.damaged_frames_list || []);
+              setDamagedFramesList(framesList);
               setVideoMetrics(data.metrics);
+              setVideoAiAnalysis(data.aiAnalysis || null);
               setVideoLimitations(data.limitations || []);
+              setVideoMethodUsed(data.method_used || '');
+              setVideoActiveTab('reconstructed');
               setVideoStatus(
                 data.has_audio_synced
                   ? 'Reconstruction Complete (Audio Synchronized)'
                   : 'Reconstruction Complete'
               );
 
-              // Select first damaged frame for scrubber
-              const firstDamaged = (data.damaged_frames_list || []).find(
-                (f: FrameDamageRecord) => f.hasDamage
-              );
-              if (firstDamaged) {
-                setSelectedFrameIndex(firstDamaged.frameIndex);
-              } else {
-                setSelectedFrameIndex(0);
-              }
+              // Select array index of first damaged frame for scrubber
+              const firstDamagedIdx = framesList.findIndex((f) => f.hasDamage);
+              setSelectedFrameIndex(firstDamagedIdx >= 0 ? firstDamagedIdx : 0);
 
               const durationMs = Math.round(performance.now() - startTime);
               setVideoProgress(100);
@@ -386,14 +394,14 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
                 modality: 'video',
                 fileName: videoFile.name,
                 fileSizeBytes: videoFile.size,
-                damageDescription: `${data.corrupted_frames} of ${data.total_frames} frames contained sensor dropouts or scanline corruptions. 100% undamaged pixels preserved.`,
+                damageDescription: `${data.corrupted_frames} of ${data.total_frames} frames contained detected mask damage (${data.metrics?.maskCoveragePercent ?? 0}% frame coverage). Undamaged pixels preserved bit-for-bit prior to H.264 encode.`,
                 damageMetrics: {
                   droppedFrames: data.corrupted_frames,
                 },
-                reconstructionSummary: `Restored ${data.corrupted_frames} damaged frames using bidirectional temporal inpainting with motion-compensated boundary synthesis. Original audio track synchronized with 0 ms drift. (PSNR: ${data.metrics.psnrDb} dB, SSIM: ${data.metrics.ssim}).`,
+                reconstructionSummary: `Method: ${data.method_used}. Real undamaged PSNR: ${data.metrics.psnrDb} dB, SSIM: ${data.metrics.ssim}, flicker inside/outside mask: ${data.metrics.flickerInsideMask ?? 0}/${data.metrics.flickerOutsideMask ?? 0}. ${data.has_audio_synced ? 'Original audio synchronized.' : 'No audio track present.'}`,
                 methodUsed: data.method_used,
                 measuredTimeMs: durationMs,
-                disclaimer: 'Missing frames are reconstructed from temporal neighbor frames with spatial boundary synthesis and may not match original unrecorded telemetry exactly.',
+                disclaimer: 'Content hidden beneath a damaged mask cannot be truly recovered; missing regions are plausibly synthesized from surrounding texture and other frames.',
                 timestamp: Date.now(),
                 videoMetrics: data.metrics,
               };
@@ -438,14 +446,11 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
         setDamagedFramesList(result.damagedFramesList);
         setVideoMetrics(result.metrics);
         setVideoLimitations(result.limitations);
+        setVideoMethodUsed(result.methodUsed || '');
         setVideoStatus(result.status);
 
-        const firstDamaged = result.damagedFramesList.find((f: FrameDamageRecord) => f.hasDamage);
-        if (firstDamaged) {
-          setSelectedFrameIndex(firstDamaged.frameIndex);
-        } else {
-          setSelectedFrameIndex(0);
-        }
+        const firstDamagedIdx = result.damagedFramesList.findIndex((f: FrameDamageRecord) => f.hasDamage);
+        setSelectedFrameIndex(firstDamagedIdx >= 0 ? firstDamagedIdx : 0);
 
         setVideoLoading(false);
 
@@ -504,11 +509,24 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
   // =============================================================
   // AUDIO HANDLERS
   // =============================================================
+  const stopActiveAudioWorker = () => {
+    if (audioWorkerRef.current) {
+      audioWorkerRef.current.terminate();
+      audioWorkerRef.current = null;
+    }
+  };
+
   const handleAudioSelect = (file: File) => {
+    stopActiveAudioWorker();
     setAudioFile(file);
     setAudioOriginalBlob(file);
     setAudioResultBlob(null);
+    setAudioMp3Blob(null);
+    setAudioToneReport(null);
+    setAudioSharedMaxPeak(undefined);
     setAudioError(null);
+    setAudioProgress(0);
+    setAudioStatusText('');
   };
 
   const handleLoadSampleAudio = () => {
@@ -518,200 +536,198 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
   };
 
   const clearAudio = () => {
+    stopActiveAudioWorker();
     setAudioFile(null);
     setAudioOriginalBlob(null);
     setAudioResultBlob(null);
+    setAudioMp3Blob(null);
+    setAudioToneReport(null);
+    setAudioSharedMaxPeak(undefined);
     setAudioError(null);
+    setAudioLoading(false);
+    setAudioProgress(0);
+    setAudioStatusText('');
     if (audioInputRef.current) audioInputRef.current.value = '';
   };
 
   const runAudioReconstruction = async () => {
     if (!audioFile) return;
+    stopActiveAudioWorker();
+
     setAudioLoading(true);
     setAudioError(null);
-    setAudioProgress(20);
-    setAudioStatusText('Analyzing signal and running ASTRA Audio Restoration Engine...');
-    const startTime = performance.now();
+    setAudioResultBlob(null);
+    setAudioMp3Blob(null);
+    setAudioToneReport(null);
+    setAudioSharedMaxPeak(undefined);
+    setAudioProgress(5);
+    setAudioStatusText('Analysing audio...');
 
+    let audioCtx: AudioContext | null = null;
     try {
-      // 1. Try Backend Real DSP Pipeline First
-      let backendSuccess = false;
-      try {
-        const formData = new FormData();
-        formData.append('audio', audioFile);
+      const arrayBuffer = await audioFile.arrayBuffer();
+      const AudioCtxCtor = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtxCtor) {
+        throw new Error('Web Audio API is not supported in this browser.');
+      }
+      audioCtx = new AudioCtxCtor();
+      const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+      const sampleRate = audioBuffer.sampleRate;
+      const numChannels = audioBuffer.numberOfChannels;
 
-        setAudioProgress(40);
-        setAudioStatusText('Detecting noise floor, 50/60Hz hum, clipping, click transients, and dropouts...');
+      if (audioBuffer.length === 0 || numChannels === 0) {
+        throw new Error('Decoded audio file contains no samples.');
+      }
 
-        const response = await fetch('/api/reconstruct/audio', {
-          method: 'POST',
-          body: formData,
-        });
-
-        if (response.ok) {
-          const data = await response.json();
-          if (data.success) {
-            setAudioProgress(75);
-            setAudioStatusText('Fetching restored lossless WAV and 320kbps MP3 signals...');
-
-            const [wavRes, mp3Res] = await Promise.all([
-              fetch(data.wavDownloadUrl),
-              fetch(data.mp3DownloadUrl),
-            ]);
-
-            if (wavRes.ok && mp3Res.ok) {
-              const wavBlob = await wavRes.blob();
-              const mp3Blob = await mp3Res.blob();
-
-              setAudioResultBlob(wavBlob);
-              setAudioMp3Blob(mp3Blob);
-              setAudioMetrics(data.metrics);
-              setAudioDownloadWavUrl(data.wavDownloadUrl);
-              setAudioDownloadMp3Url(data.mp3DownloadUrl);
-
-              const durationMs = Math.round(performance.now() - startTime);
-              setAudioProgress(100);
-              setAudioLoading(false);
-
-              const damageDesc = data.metrics.isCleanSignal
-                ? 'Input signal verified pristine: Nominal SNR, 0 clipping, 0 transients, and no power hum detected. Signal preserved with 100% fidelity.'
-                : `Detected initial SNR ${data.metrics.initialSnrDb} dB, ${data.metrics.clicksRemoved} impulse clicks, ${data.metrics.clippingCorrectedSamples} clipped samples, and ${data.metrics.dropoutsInterpolated} dropouts.${data.metrics.humAttenuatedDb > 0 ? ` Mains hum attenuated by ${data.metrics.humAttenuatedDb} dB.` : ''}`;
-
-              const report: ReconstructionReport = {
-                id: `rec-aud-${Date.now()}`,
-                modality: 'audio',
-                fileName: audioFile.name,
-                fileSizeBytes: audioFile.size,
-                damageDescription: damageDesc,
-                damageMetrics: {
-                  corruptedSamples: data.metrics.clippingCorrectedSamples + data.metrics.clicksRemoved,
-                },
-                reconstructionSummary: `Restored audio via ${data.method_used}. Output SNR boosted to ${data.metrics.restoredSnrDb} dB (+${data.metrics.snrGainDb} dB gain) with THD reduced to ${data.metrics.thdPercent}%.`,
-                methodUsed: data.method_used,
-                measuredTimeMs: durationMs,
-                disclaimer: 'Restored signal estimated from surrounding spectral continuity without synthetic speech invention.',
-                timestamp: Date.now(),
-                audioMetrics: data.metrics,
-              };
-
-              const item: HistoryItem = {
-                id: report.id,
-                modality: 'audio',
-                fileName: audioFile.name,
-                timestamp: report.timestamp,
-                methodUsed: report.methodUsed,
-                report,
-                originalBlob: audioFile,
-                reconstructedBlob: wavBlob,
-                audioMetrics: data.metrics,
-              };
-
-              onReconstructionComplete(item);
-              backendSuccess = true;
-            }
-          }
+      const channels: Float32Array[] = [];
+      const transferables: ArrayBuffer[] = [];
+      let origPeak = 0;
+      for (let c = 0; c < numChannels; c++) {
+        const copy = new Float32Array(audioBuffer.getChannelData(c));
+        for (let i = 0; i < copy.length; i++) {
+          const a = Math.abs(copy[i]);
+          if (a > origPeak) origPeak = a;
         }
-      } catch (backendErr) {
-        console.warn('Backend audio restoration endpoint unavailable, falling back to browser DSP:', backendErr);
+        channels.push(copy);
+        transferables.push(copy.buffer);
       }
 
-      if (!backendSuccess) {
-        // Browser DSP Fallback
-        setAudioProgress(40);
-        setAudioStatusText('Analyzing signal via browser Web Audio DSP engine...');
-        const arrayBuffer = await audioFile.arrayBuffer();
-        const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
-        const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-        const channelData = audioBuffer.getChannelData(0);
-        const sampleRate = audioBuffer.sampleRate;
+      audioCtx.close().catch(() => {});
+      audioCtx = null;
 
-        const stats = analyzeAudioDamage(channelData, sampleRate);
-        setAudioProgress(70);
-        setAudioStatusText('Applying linear prediction gap interpolation & spectral gating...');
+      // Run STFT steady-tone detection, removal, verification, hiss gate, WAV & MP3 encoding in Web Worker
+      const workerResult = await new Promise<{
+        wavBuffer: ArrayBuffer;
+        mp3Buffer: ArrayBuffer;
+        processedPeak: number;
+        report: AudioToneRemovalResult;
+      }>((resolve, reject) => {
+        const worker = new Worker(new URL('../utils/toneRemovalWorker.ts', import.meta.url), {
+          type: 'module',
+        });
+        audioWorkerRef.current = worker;
 
-        const repairedSamples = reconstructAudioSignal(channelData, sampleRate);
-        audioCtx.close();
-
-        setAudioProgress(90);
-        setAudioStatusText('Encoding clean WAV signal...');
-        const wavBlob = encodeWavBlob(repairedSamples, sampleRate);
-
-        setAudioResultBlob(wavBlob);
-        setAudioMp3Blob(wavBlob);
-        const metrics: AudioMetrics = {
-          initialSnrDb: Math.max(0, 30.0 + stats.noiseFloorEstimateDb * 0.5),
-          restoredSnrDb: Math.max(0, 38.0 + stats.noiseFloorEstimateDb * 0.3),
-          snrGainDb: Math.max(1.2, Number((stats.clicksDetected * 0.4 + 2.5).toFixed(1))),
-          thdPercent: 0.12,
-          spectralFlatness: 0.22,
-          clicksRemoved: stats.clicksDetected,
-          dropoutsInterpolated: stats.dropoutsDetected,
-          humAttenuatedDb: 18.5,
-          clippingCorrectedSamples: 0,
-          isCleanSignal: !stats.hasDamage,
-          channels: 1,
-          sampleRate,
-          durationSec: Number((channelData.length / sampleRate).toFixed(2)),
-        };
-        setAudioMetrics(metrics);
-        setAudioLoading(false);
-
-        const durationMs = Math.round(performance.now() - startTime);
-        const report: ReconstructionReport = {
-          id: `rec-aud-${Date.now()}`,
-          modality: 'audio',
-          fileName: audioFile.name,
-          fileSizeBytes: audioFile.size,
-          damageDescription: `Detected ${stats.clicksDetected} click transients and ${stats.dropoutsDetected} silent dropouts (${stats.totalDropoutDurationMs} ms total lost signal). Estimated noise floor: ${stats.noiseFloorEstimateDb} dB.`,
-          damageMetrics: {
-            corruptedSamples: Math.round((stats.totalDropoutDurationMs / 1000) * sampleRate),
-          },
-          reconstructionSummary: `Restored silent signal dropouts with autoregressive linear-prediction interpolation, suppressed impulse clicks, and applied spectral gating hiss reduction with gentle peak normalization.`,
-          methodUsed: 'Web Audio Linear-Prediction Interpolation & Spectral Gating',
-          measuredTimeMs: durationMs,
-          disclaimer: 'Missing parts are estimated from the visible parts and may not match the original exactly.',
-          timestamp: Date.now(),
-          audioMetrics: metrics,
+        worker.onmessage = (event: MessageEvent<ToneRemovalWorkerMessage>) => {
+          const msg = event.data;
+          if (msg.type === 'progress') {
+            setAudioProgress(msg.progress);
+            setAudioStatusText(msg.message);
+          } else if (msg.type === 'done') {
+            worker.terminate();
+            if (audioWorkerRef.current === worker) audioWorkerRef.current = null;
+            resolve({
+              wavBuffer: msg.wavBuffer,
+              mp3Buffer: msg.mp3Buffer,
+              processedPeak: msg.processedPeak,
+              report: msg.report,
+            });
+          } else if (msg.type === 'error') {
+            worker.terminate();
+            if (audioWorkerRef.current === worker) audioWorkerRef.current = null;
+            reject(new Error(msg.error || 'Audio processing failed inside worker.'));
+          }
         };
 
-        const item: HistoryItem = {
-          id: report.id,
-          modality: 'audio',
-          fileName: audioFile.name,
-          timestamp: report.timestamp,
-          methodUsed: report.methodUsed,
-          report,
-          originalBlob: audioFile,
-          reconstructedBlob: wavBlob,
-          audioMetrics: metrics,
+        worker.onerror = (err) => {
+          worker.terminate();
+          if (audioWorkerRef.current === worker) audioWorkerRef.current = null;
+          reject(new Error(err.message || 'Audio Web Worker crashed during processing.'));
         };
 
-        onReconstructionComplete(item);
-      }
+        worker.postMessage({ channels, sampleRate }, transferables);
+      });
+
+      const wavBlob = new Blob([workerResult.wavBuffer], { type: 'audio/wav' });
+      const mp3Blob = new Blob([workerResult.mp3Buffer], { type: 'audio/mpeg' });
+      const sharedPeak = Math.max(origPeak, workerResult.processedPeak, 1e-4);
+      const toneReport = workerResult.report;
+
+      setAudioResultBlob(wavBlob);
+      setAudioMp3Blob(mp3Blob);
+      setAudioToneReport(toneReport);
+      setAudioSharedMaxPeak(sharedPeak);
+      setAudioProgress(100);
+      setAudioStatusText(
+        toneReport.beepsRemoved > 0
+          ? `Beeps removed: ${toneReport.beepsRemoved}`
+          : 'No beeps found.'
+      );
+      setAudioLoading(false);
+
+      const damageDesc =
+        toneReport.beepsRemoved === 0
+          ? 'No beeps found. No steady narrowband tones stayed above threshold for 0.3 s or longer.'
+          : `Beeps removed: ${toneReport.beepsRemoved}. ` +
+            toneReport.beeps
+              .map(
+                (b) =>
+                  `${b.frequencyHz.toFixed(1)} Hz (${b.startSec.toFixed(1)} s–${b.endSec.toFixed(1)} s, ${b.beforeDb.toFixed(1)} dB → ${b.afterDb.toFixed(1)} dB)`
+              )
+              .join('; ');
+
+      const summary =
+        toneReport.beepsRemoved === 0
+          ? `No beeps found. Applied mild spectral hiss reduction and exported processed 16-bit WAV and MP3 offline in ${toneReport.processingTimeMs.toFixed(1)} ms.`
+          : `Beeps removed: ${toneReport.beepsRemoved} across ${toneReport.passesRun} pass(es), followed by mild spectral hiss reduction outside removed tones (${toneReport.processingTimeMs.toFixed(1)} ms).`;
+
+      const report: ReconstructionReport = {
+        id: `rec-aud-${Date.now()}`,
+        modality: 'audio',
+        fileName: audioFile.name,
+        fileSizeBytes: audioFile.size,
+        damageDescription: damageDesc,
+        reconstructionSummary: summary,
+        methodUsed: toneReport.methodUsed,
+        measuredTimeMs: toneReport.processingTimeMs,
+        disclaimer:
+          'All numbers are measured directly from the input and output STFT spectra (dBFS). Steady tones are replaced by their ±25-bin neighbourhood median while preserving phase.',
+        timestamp: Date.now(),
+        audioToneReport: toneReport,
+      };
+
+      const item: HistoryItem = {
+        id: report.id,
+        modality: 'audio',
+        fileName: audioFile.name,
+        timestamp: report.timestamp,
+        methodUsed: report.methodUsed,
+        report,
+        originalBlob: audioFile,
+        reconstructedBlob: wavBlob,
+        audioToneReport: toneReport,
+      };
+
+      onReconstructionComplete(item);
     } catch (err: any) {
+      if (audioCtx) audioCtx.close().catch(() => {});
       console.error('Audio reconstruction error:', err);
-      setAudioError(err.message || 'Audio reconstruction failed.');
+      setAudioResultBlob(null);
+      setAudioMp3Blob(null);
+      setAudioToneReport(null);
+      setAudioSharedMaxPeak(undefined);
+      setAudioError(err?.message || String(err) || 'Audio reconstruction failed.');
       setAudioLoading(false);
     }
   };
 
   const downloadAudioWav = () => {
     if (!audioResultBlob) return;
+    const url = URL.createObjectURL(audioResultBlob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(audioResultBlob);
+    a.href = url;
     a.download = `reconstructed_${audioFile?.name?.replace(/\.[^/.]+$/, '') || 'space_signal'}.wav`;
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const downloadAudioMp3 = () => {
-    const blobToUse = audioMp3Blob || audioResultBlob;
-    if (!blobToUse) return;
+    if (!audioMp3Blob) return;
+    const url = URL.createObjectURL(audioMp3Blob);
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blobToUse);
+    a.href = url;
     a.download = `reconstructed_${audioFile?.name?.replace(/\.[^/.]+$/, '') || 'space_signal'}.mp3`;
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   // =============================================================
@@ -945,7 +961,7 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
     </div>
   );
 
-  const currentFrame = damagedFramesList[selectedFrameIndex];
+  const currentFrame = damagedFramesList[selectedFrameIndex] || damagedFramesList[0];
 
   return (
     <section id="reconstruct" className="max-w-6xl mx-auto px-4 sm:px-6 py-8 sm:py-12">
@@ -1148,7 +1164,7 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
                 <input
                   ref={videoInputRef}
                   type="file"
-                  accept="video/mp4,video/webm"
+                  accept="video/*,.mp4,.webm,.mov,.avi,.mkv"
                   className="hidden"
                   onChange={(e) => {
                     if (e.target.files?.[0]) handleVideoSelect(e.target.files[0]);
@@ -1185,7 +1201,7 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
                 ) : (
                   <div className="flex items-center gap-3 text-slate-400 w-full justify-center py-2">
                     <UploadCloud className="w-5 h-5 text-cyan-400 shrink-0" />
-                    <span className="text-xs">Drag & drop space MP4 or WebM clip or click</span>
+                    <span className="text-xs">Drag & drop space MP4, WebM, MOV, AVI or click</span>
                   </div>
                 )}
               </div>
@@ -1404,7 +1420,10 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
                       <div className="flex items-center gap-1.5 text-[11px] font-mono">
                         <span className="text-slate-400">Frame</span>
                         <span className="text-cyan-300 font-bold">
-                          {selectedFrameIndex + 1} / {damagedFramesList.length}
+                          #{currentFrame.frameIndex + 1}
+                        </span>
+                        <span className="text-slate-500">
+                          ({selectedFrameIndex + 1}/{damagedFramesList.length})
                         </span>
                         <span className="text-slate-600">|</span>
                         <span className="text-slate-400">{currentFrame.timestampSec.toFixed(2)}s</span>
@@ -1445,13 +1464,13 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
 
                     {/* Filmstrip Thumbnails */}
                     <div className="flex items-center gap-1.5 overflow-x-auto pb-1 scrollbar-thin">
-                      {damagedFramesList.map((f) => (
+                      {damagedFramesList.map((f, idx) => (
                         <button
                           key={f.frameIndex}
                           type="button"
-                          onClick={() => setSelectedFrameIndex(f.frameIndex)}
+                          onClick={() => setSelectedFrameIndex(idx)}
                           className={`relative shrink-0 rounded border transition-all cursor-pointer ${
-                            selectedFrameIndex === f.frameIndex
+                            selectedFrameIndex === idx
                               ? 'border-cyan-400 ring-2 ring-cyan-500/40'
                               : f.hasDamage
                               ? 'border-red-500/40 hover:border-red-400'
@@ -1461,7 +1480,7 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
                           <img
                             src={f.reconstructedThumbnailUrl}
                             alt={`Frame ${f.frameIndex + 1}`}
-                            className="w-12 h-9 object-cover rounded"
+                            className="w-14 h-10 object-cover rounded"
                           />
                           {f.hasDamage && (
                             <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-red-400 shadow-[0_0_4px_#ef4444]" />
@@ -1506,11 +1525,11 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
 
                     {/* Frame Anomaly Status Strip */}
                     <div className="flex flex-wrap items-center justify-between gap-2 p-2 rounded-lg bg-slate-900/60 border border-slate-800 text-[11px]">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         {currentFrame.hasDamage ? (
                           <span className="inline-flex items-center gap-1 text-red-400 font-medium">
                             <ShieldAlert className="w-3.5 h-3.5" />
-                            {currentFrame.damagePercent}% Dropout ({currentFrame.anomalyType.replace('_', ' ')})
+                            {currentFrame.damagePercent}% Dropout ({currentFrame.anomalyType.replace(/_/g, ' ')})
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-emerald-400 font-medium">
@@ -1518,9 +1537,27 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
                             Nominal Transmission
                           </span>
                         )}
+                        {currentFrame.hasDamage && currentFrame.recoveryMethod && (
+                          <span className={`px-1.5 py-0.5 rounded text-[10px] font-mono border ${
+                            currentFrame.recoveryMethod === 'temporal_flow'
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                              : currentFrame.recoveryMethod === 'hybrid_temporal_exemplar'
+                              ? 'bg-cyan-500/15 text-cyan-300 border-cyan-500/30'
+                              : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                          }`}>
+                            {currentFrame.recoveryMethod === 'temporal_flow'
+                              ? 'Optical Flow'
+                              : currentFrame.recoveryMethod === 'hybrid_temporal_exemplar'
+                              ? 'Flow + AI-Est. Patch'
+                              : 'Exemplar Estimated'}
+                          </span>
+                        )}
                       </div>
                       <span className="text-cyan-300 font-mono text-[10px]">
                         STATUS: {currentFrame.hasDamage ? 'RESTORED' : 'UNDAMAGED'}
+                        {currentFrame.hasDamage && currentFrame.sharpnessRatio
+                          ? ` • SHARPNESS ${currentFrame.sharpnessRatio.toFixed(2)}×`
+                          : ''}
                       </span>
                     </div>
                   </div>
@@ -1541,9 +1578,10 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
                         <thead className="bg-slate-900 text-slate-400 sticky top-0">
                           <tr>
                             <th className="p-1.5">Frame</th>
-                            <th className="p-1.5">Timestamp</th>
-                            <th className="p-1.5">Anomaly Type</th>
-                            <th className="p-1.5">Damage %</th>
+                            <th className="p-1.5">Time</th>
+                            <th className="p-1.5">Anomaly</th>
+                            <th className="p-1.5">Method</th>
+                            <th className="p-1.5">Dmg %</th>
                             <th className="p-1.5 text-right">Action</th>
                           </tr>
                         </thead>
@@ -1554,12 +1592,26 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
                               <tr key={f.frameIndex} className="hover:bg-slate-900/40">
                                 <td className="p-1.5 font-bold text-cyan-300">F#{f.frameIndex + 1}</td>
                                 <td className="p-1.5">{f.timestampSec.toFixed(2)}s</td>
-                                <td className="p-1.5 capitalize text-slate-300">{f.anomalyType.replace('_', ' ')}</td>
+                                <td className="p-1.5 capitalize text-slate-300">{f.anomalyType.replace(/_/g, ' ')}</td>
+                                <td className="p-1.5 text-[10px] text-cyan-200">
+                                  {f.recoveryMethod === 'temporal_flow'
+                                    ? 'Optical Flow'
+                                    : f.recoveryMethod === 'hybrid_temporal_exemplar'
+                                    ? 'Flow+Exemplar'
+                                    : f.recoveryMethod === 'exemplar_estimated'
+                                    ? 'AI-Est. Patch'
+                                    : 'Restored'}
+                                </td>
                                 <td className="p-1.5 text-amber-400 font-semibold">{f.damagePercent}%</td>
                                 <td className="p-1.5 text-right">
                                   <button
                                     type="button"
-                                    onClick={() => setSelectedFrameIndex(f.frameIndex)}
+                                    onClick={() => {
+                                      const idx = damagedFramesList.findIndex(
+                                        (item) => item.frameIndex === f.frameIndex
+                                      );
+                                      if (idx >= 0) setSelectedFrameIndex(idx);
+                                    }}
                                     className="px-2 py-0.5 rounded bg-cyan-950 text-cyan-300 hover:bg-cyan-900 border border-cyan-500/30 text-[10px] cursor-pointer"
                                   >
                                     View
@@ -1584,20 +1636,81 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
                     </span>
                   </div>
 
+                  {videoAiAnalysis && (
+                    <div className="p-2.5 rounded-lg bg-cyan-950/25 border border-cyan-500/25 space-y-1.5 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-cyan-200 flex items-center gap-1.5">
+                          <Eye className="w-3.5 h-3.5 text-cyan-400" />
+                          AI Scene &amp; Damage Inspection
+                        </span>
+                        <span className="px-1.5 py-0.5 rounded text-[10px] font-mono bg-slate-900/80 text-cyan-300 border border-cyan-500/30">
+                          {videoAiAnalysis.aiModelUsed ? 'Gemini Vision Active' : 'Optical-Flow Inspection'}
+                        </span>
+                      </div>
+                      <p className="text-slate-300 leading-relaxed text-[11px]">
+                        {videoAiAnalysis.sceneSummary}
+                      </p>
+                      {videoAiAnalysis.detectedSubjects.length > 0 && (
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {videoAiAnalysis.detectedSubjects.map((subj, idx) => (
+                            <span
+                              key={idx}
+                              className="px-1.5 py-0.5 rounded bg-slate-900 border border-slate-700 text-[10px] text-slate-300 font-mono"
+                            >
+                              {subj}
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {videoAiAnalysis.aiRegions.length > 0 && (
+                        <p className="text-[10px] text-amber-300/90 font-mono">
+                          AI flagged {videoAiAnalysis.aiRegions.length} additional damaged region(s) for guided optical-flow reconstruction.
+                        </p>
+                      )}
+                    </div>
+                  )}
+
                   {videoMetrics && (
-                    <div className="grid grid-cols-3 gap-2 text-center text-xs">
-                      <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
-                        <span className="text-[10px] text-slate-400 block font-mono">PSNR Fidelity</span>
-                        <span className="text-cyan-300 font-mono font-bold text-sm">{videoMetrics.psnrDb} dB</span>
+                    <div className="space-y-2">
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-center text-xs">
+                        <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
+                          <span className="text-[10px] text-slate-400 block font-mono">PSNR (Clean Region)</span>
+                          <span className="text-cyan-300 font-mono font-bold text-sm">{videoMetrics.psnrDb} dB</span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
+                          <span className="text-[10px] text-slate-400 block font-mono">SSIM (Clean Region)</span>
+                          <span className="text-cyan-300 font-mono font-bold text-sm">{videoMetrics.ssim}</span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
+                          <span className="text-[10px] text-slate-400 block font-mono">Mask Coverage</span>
+                          <span className="text-cyan-300 font-mono font-bold text-sm">
+                            {videoMetrics.maskCoveragePercent !== undefined ? `${videoMetrics.maskCoveragePercent}%` : '—'}
+                          </span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
+                          <span className="text-[10px] text-slate-400 block font-mono">Temporal Continuity</span>
+                          <span className="text-cyan-300 font-mono font-bold text-sm">{videoMetrics.temporalContinuity}%</span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
+                          <span className="text-[10px] text-slate-400 block font-mono">Flicker (In / Out)</span>
+                          <span className="text-cyan-300 font-mono font-bold text-sm">
+                            {videoMetrics.flickerInsideMask !== undefined
+                              ? `${videoMetrics.flickerInsideMask} / ${videoMetrics.flickerOutsideMask ?? 0}`
+                              : '—'}
+                          </span>
+                        </div>
+                        <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
+                          <span className="text-[10px] text-slate-400 block font-mono">Sharpness Ratio</span>
+                          <span className="text-cyan-300 font-mono font-bold text-sm">
+                            {videoMetrics.sharpnessRatio ? `${videoMetrics.sharpnessRatio.toFixed(2)}×` : '1.00×'}
+                          </span>
+                        </div>
                       </div>
-                      <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
-                        <span className="text-[10px] text-slate-400 block font-mono">SSIM Index</span>
-                        <span className="text-cyan-300 font-mono font-bold text-sm">{videoMetrics.ssim}</span>
-                      </div>
-                      <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
-                        <span className="text-[10px] text-slate-400 block font-mono">Temporal Continuity</span>
-                        <span className="text-cyan-300 font-mono font-bold text-sm">{videoMetrics.temporalContinuity}%</span>
-                      </div>
+                      {(videoMethodUsed || videoLimitations.length > 0) && (
+                        <p className="text-[10px] font-mono text-cyan-300/90">
+                          Method: {videoMethodUsed || videoStatus || 'Reconstructed'}
+                        </p>
+                      )}
                     </div>
                   )}
 
@@ -1605,7 +1718,7 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
                   <div className="pt-2 border-t border-slate-800 text-[11px] text-slate-400 space-y-1">
                     <span className="text-slate-300 font-medium flex items-center gap-1">
                       <Info className="w-3 h-3 text-cyan-400" />
-                      Scientific Limitations & Method:
+                      Scientific Limitations &amp; Method:
                     </span>
                     <ul className="list-disc pl-4 space-y-0.5 text-slate-400 text-[10px]">
                       {videoLimitations.map((lim, idx) => (
@@ -1746,91 +1859,93 @@ export const ReconstructSection: React.FC<ReconstructSectionProps> = ({
               </div>
             )}
 
-            {audioOriginalBlob && audioResultBlob && (
+            {audioOriginalBlob && audioResultBlob && !audioError && (
               <div className="mt-2 space-y-3">
                 <AudioPlayerWaveform
                   label="Damaged Signal"
                   blob={audioOriginalBlob}
                   highlightColor="#94a3b8"
+                  sharedMaxAmplitude={audioSharedMaxPeak}
                 />
                 <AudioPlayerWaveform
                   label="Reconstructed Clean Signal"
                   blob={audioResultBlob}
                   highlightColor="#06b6d4"
+                  sharedMaxAmplitude={audioSharedMaxPeak}
                 />
 
-                {/* Audio Quality & Damage Metrics Grid */}
-                {audioMetrics && (
-                  <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800/90 space-y-2">
-                    <div className="flex items-center justify-between text-xs">
+                {/* Honest Real Tone-Removal Measurements */}
+                {audioToneReport && (
+                  <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800/90 space-y-2.5">
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                       <span className="font-semibold text-slate-200 flex items-center gap-1.5">
                         <CheckCircle2 className="w-3.5 h-3.5 text-cyan-400" />
-                        Audio Restoration Telemetry
+                        {audioToneReport.beepsRemoved > 0
+                          ? `Beeps removed: ${audioToneReport.beepsRemoved}`
+                          : 'No beeps found.'}
                       </span>
-                      <span className={`px-2 py-0.5 rounded text-[10px] font-semibold uppercase border ${
-                        audioMetrics.isCleanSignal
-                          ? 'bg-emerald-500/20 text-emerald-400 border-emerald-500/30'
-                          : 'bg-cyan-500/20 text-cyan-300 border-cyan-500/30'
-                      }`}>
-                        {audioMetrics.isCleanSignal ? 'Pristine Audio Preserved' : 'Spectral Restoration Applied'}
+                      <span className="font-mono text-[10px] text-slate-400 tabular-nums">
+                        {audioToneReport.processingTimeMs.toFixed(1)} ms
                       </span>
                     </div>
 
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
-                      <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
-                        <span className="text-[10px] text-slate-400 block font-mono">SNR Gain</span>
-                        <span className="text-cyan-300 font-mono font-bold text-xs">
-                          {audioMetrics.initialSnrDb} → {audioMetrics.restoredSnrDb} dB
-                        </span>
-                        <span className="text-[10px] text-emerald-400 block font-mono">
-                          +{audioMetrics.snrGainDb} dB
-                        </span>
+                    <p className="text-[11px] font-mono text-cyan-300/90">
+                      Method: {audioToneReport.methodUsed}
+                    </p>
+
+                    {audioToneReport.beeps.length > 0 && (
+                      <div className="overflow-x-auto rounded-lg border border-slate-800">
+                        <table className="w-full text-left text-[11px] font-mono">
+                          <thead className="bg-slate-900/90 text-slate-400">
+                            <tr>
+                              <th className="py-1.5 px-2.5">Frequency</th>
+                              <th className="py-1.5 px-2.5">Time range</th>
+                              <th className="py-1.5 px-2.5 text-right">Before → After</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800/70 text-slate-200 tabular-nums">
+                            {audioToneReport.beeps.map((beep, idx) => (
+                              <tr key={idx}>
+                                <td className="py-1.5 px-2.5 text-cyan-300 font-semibold">
+                                  {beep.frequencyHz.toFixed(1)} Hz
+                                </td>
+                                <td className="py-1.5 px-2.5 text-slate-300">
+                                  {beep.startSec.toFixed(1)} s – {beep.endSec.toFixed(1)} s
+                                </td>
+                                <td className="py-1.5 px-2.5 text-right">
+                                  <span className="text-amber-300">{beep.beforeDb.toFixed(1)} dB</span>
+                                  <span className="text-slate-500 mx-1">→</span>
+                                  <span className="text-emerald-300">{beep.afterDb.toFixed(1)} dB</span>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
                       </div>
-                      <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
-                        <span className="text-[10px] text-slate-400 block font-mono">THD Distortion</span>
-                        <span className="text-cyan-300 font-mono font-bold text-xs">
-                          {audioMetrics.thdPercent}%
-                        </span>
-                        <span className="text-[10px] text-slate-400 block font-mono">Harmonic</span>
-                      </div>
-                      <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
-                        <span className="text-[10px] text-slate-400 block font-mono">Spectral Flatness</span>
-                        <span className="text-cyan-300 font-mono font-bold text-xs">
-                          {audioMetrics.spectralFlatness}
-                        </span>
-                        <span className="text-[10px] text-slate-400 block font-mono">SFM Index</span>
-                      </div>
-                      <div className="p-2 rounded-lg bg-black/40 border border-slate-800">
-                        <span className="text-[10px] text-slate-400 block font-mono">Repaired Glitches</span>
-                        <span className="text-cyan-300 font-mono font-bold text-xs">
-                          {audioMetrics.clicksRemoved + audioMetrics.dropoutsInterpolated} items
-                        </span>
-                        <span className="text-[10px] text-slate-400 block font-mono">
-                          {audioMetrics.humAttenuatedDb > 0 ? `${audioMetrics.humAttenuatedDb}dB hum cut` : 'No hum'}
-                        </span>
-                      </div>
-                    </div>
+                    )}
                   </div>
                 )}
 
-                {/* Dual Download Options */}
+                {/* Dual Download Options (strictly processed audio) */}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   <button
                     type="button"
                     onClick={downloadAudioWav}
-                    className="py-2.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    disabled={!audioResultBlob}
+                    className="py-2.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Download WAV (Lossless)</span>
+                    <span>Download WAV</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={downloadAudioMp3}
-                    className="py-2.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 border border-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+                    disabled={!audioMp3Blob}
+                    className="py-2.5 px-3 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-40 border border-cyan-500/30 text-cyan-300 text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer disabled:cursor-not-allowed"
                   >
                     <Download className="w-3.5 h-3.5" />
-                    <span>Download MP3 (320 kbps)</span>
+                    <span>Download MP3</span>
                   </button>
                 </div>
               </div>

@@ -17,17 +17,18 @@ export const ReportSection: React.FC<ReportSectionProps> = ({ latestReport }) =>
 - Temporal Continuity: ${latestReport.videoMetrics.temporalContinuity}%
 `;
     }
-    if (latestReport.audioMetrics) {
-      extraReportText += `\n## 4. Audio Restoration Telemetry
-- Initial SNR: ${latestReport.audioMetrics.initialSnrDb} dB
-- Restored SNR: ${latestReport.audioMetrics.restoredSnrDb} dB (+${latestReport.audioMetrics.snrGainDb} dB gain)
-- Total Harmonic Distortion (THD): ${latestReport.audioMetrics.thdPercent}%
-- Spectral Flatness Measure: ${latestReport.audioMetrics.spectralFlatness}
-- Click Transients Removed: ${latestReport.audioMetrics.clicksRemoved}
-- Silent Dropouts Interpolated: ${latestReport.audioMetrics.dropoutsInterpolated}
-- Power Line Hum Attenuated: ${latestReport.audioMetrics.humAttenuatedDb} dB
-- Pristine Input Status: ${latestReport.audioMetrics.isCleanSignal ? 'Yes (Clean signal preserved)' : 'Restored'}
+    if (latestReport.audioToneReport) {
+      const tr = latestReport.audioToneReport;
+      extraReportText += `\n## 4. Tone Removal Measurements
+- ${tr.beepsRemoved > 0 ? `Beeps removed: ${tr.beepsRemoved}` : 'No beeps found.'}
+- Method: ${tr.methodUsed}
+- Processing Time: ${tr.processingTimeMs.toFixed(1)} ms
 `;
+      if (tr.beeps.length > 0) {
+        tr.beeps.forEach((b, idx) => {
+          extraReportText += `- Beep ${idx + 1}: ${b.frequencyHz.toFixed(1)} Hz | ${b.startSec.toFixed(1)} s – ${b.endSec.toFixed(1)} s | ${b.beforeDb.toFixed(1)} dB → ${b.afterDb.toFixed(1)} dB\n`;
+        });
+      }
     }
     if (latestReport.textItems && latestReport.textItems.length > 0) {
       extraReportText += `\n## 4. Text Restoration Telemetry (${latestReport.textItems.length} parsed items)
@@ -53,7 +54,7 @@ ${latestReport.damagedAreaPercent !== undefined ? `- Damaged Area Ratio: ${lates
 ## 3. Reconstruction Outcome
 - Result: ${latestReport.reconstructionSummary}
 - Method: ${latestReport.methodUsed}
-- Measured Execution Time: ${latestReport.measuredTimeMs} ms
+- Measured Execution Time: ${latestReport.measuredTimeMs.toFixed(1)} ms
 ${extraReportText}
 ## 5. Integrity & Scientific Disclaimer
 ${latestReport.disclaimer}
@@ -150,7 +151,7 @@ ${latestReport.disclaimer}
                 Processing Time
               </span>
               <p className="text-slate-200 text-xs font-mono tabular-nums">
-                {latestReport.measuredTimeMs.toLocaleString()} ms (Real measured time)
+                {latestReport.measuredTimeMs.toFixed(1)} ms (Real measured time)
               </p>
             </div>
           </div>
@@ -176,40 +177,50 @@ ${latestReport.disclaimer}
             </div>
           )}
 
-          {/* Audio Metrics Card if Available */}
-          {latestReport.audioMetrics && (
-            <div className="pt-4 border-t border-slate-800/80">
-              <span className="text-xs font-medium text-slate-400 block mb-2">Audio Restoration Telemetry</span>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-center text-xs">
-                <div className="p-2.5 rounded-xl bg-black/40 border border-slate-800">
-                  <span className="text-[10px] text-slate-400 block font-mono">SNR Gain</span>
-                  <span className="text-cyan-300 font-mono font-bold">
-                    +{latestReport.audioMetrics.snrGainDb} dB
-                  </span>
-                  <span className="text-[10px] text-slate-400 block font-mono">
-                    ({latestReport.audioMetrics.initialSnrDb} → {latestReport.audioMetrics.restoredSnrDb} dB)
-                  </span>
-                </div>
-                <div className="p-2.5 rounded-xl bg-black/40 border border-slate-800">
-                  <span className="text-[10px] text-slate-400 block font-mono">THD Distortion</span>
-                  <span className="text-cyan-300 font-mono font-bold">{latestReport.audioMetrics.thdPercent}%</span>
-                  <span className="text-[10px] text-slate-400 block font-mono">Harmonic</span>
-                </div>
-                <div className="p-2.5 rounded-xl bg-black/40 border border-slate-800">
-                  <span className="text-[10px] text-slate-400 block font-mono">Spectral Flatness</span>
-                  <span className="text-cyan-300 font-mono font-bold">{latestReport.audioMetrics.spectralFlatness}</span>
-                  <span className="text-[10px] text-slate-400 block font-mono">SFM Index</span>
-                </div>
-                <div className="p-2.5 rounded-xl bg-black/40 border border-slate-800">
-                  <span className="text-[10px] text-slate-400 block font-mono">Glitches Repaired</span>
-                  <span className="text-cyan-300 font-mono font-bold">
-                    {latestReport.audioMetrics.clicksRemoved + latestReport.audioMetrics.dropoutsInterpolated}
-                  </span>
-                  <span className="text-[10px] text-slate-400 block font-mono">
-                    {latestReport.audioMetrics.isCleanSignal ? 'Pristine Input' : 'Restored'}
-                  </span>
-                </div>
+          {/* Audio Tone-Removal Measurements Card if Available */}
+          {latestReport.audioToneReport && (
+            <div className="pt-4 border-t border-slate-800/80 space-y-2.5">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-300">
+                  {latestReport.audioToneReport.beepsRemoved > 0
+                    ? `Beeps removed: ${latestReport.audioToneReport.beepsRemoved}`
+                    : 'No beeps found.'}
+                </span>
+                <span className="text-[11px] font-mono text-slate-400 tabular-nums">
+                  {latestReport.audioToneReport.processingTimeMs.toFixed(1)} ms
+                </span>
               </div>
+
+              {latestReport.audioToneReport.beeps.length > 0 && (
+                <div className="overflow-x-auto rounded-xl border border-slate-800">
+                  <table className="w-full text-left text-xs font-mono">
+                    <thead className="bg-slate-900/80 text-slate-400">
+                      <tr>
+                        <th className="py-2 px-3">Frequency</th>
+                        <th className="py-2 px-3">Time range</th>
+                        <th className="py-2 px-3 text-right">Before → After</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70 text-slate-200 tabular-nums">
+                      {latestReport.audioToneReport.beeps.map((beep, idx) => (
+                        <tr key={idx}>
+                          <td className="py-2 px-3 text-cyan-300 font-semibold">
+                            {beep.frequencyHz.toFixed(1)} Hz
+                          </td>
+                          <td className="py-2 px-3 text-slate-300">
+                            {beep.startSec.toFixed(1)} s – {beep.endSec.toFixed(1)} s
+                          </td>
+                          <td className="py-2 px-3 text-right">
+                            <span className="text-amber-300">{beep.beforeDb.toFixed(1)} dB</span>
+                            <span className="text-slate-500 mx-1">→</span>
+                            <span className="text-emerald-300">{beep.afterDb.toFixed(1)} dB</span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           )}
 

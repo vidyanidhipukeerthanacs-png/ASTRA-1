@@ -4,6 +4,8 @@ import path from 'path';
 import fs from 'fs';
 import { spawn } from 'child_process';
 import { fileURLToPath } from 'url';
+import { runAiAudioPipeline } from './server/audioPipeline';
+import { runAiVideoPipeline } from './server/videoPipeline';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -44,7 +46,7 @@ app.get('/api/health', (_req: Request, res: Response) => {
   });
 });
 
-// Audio reconstruction endpoint
+// Audio reconstruction endpoint (Adaptive DSP + Short-Gap Bridging + Gemini Speech Inpainting)
 app.post('/api/reconstruct/audio', upload.single('audio'), async (req: Request, res: Response) => {
   if (!req.file) {
     res.status(400).json({ error: 'No audio file uploaded.' });
@@ -52,56 +54,30 @@ app.post('/api/reconstruct/audio', upload.single('audio'), async (req: Request, 
   }
 
   const inputPath = req.file.path;
+  const originalFileName = req.file.originalname || 'space_audio';
   const fileId = `aud_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const scriptPath = path.resolve(__dirname, 'scripts/audio_restoration.py');
 
   try {
-    const py = spawn('python3', [scriptPath, inputPath, RESULTS_DIR, fileId]);
-    let stdoutData = '';
-    let stderrData = '';
-
-    py.stdout.on('data', (chunk) => {
-      stdoutData += chunk.toString();
-    });
-
-    py.stderr.on('data', (chunk) => {
-      stderrData += chunk.toString();
-    });
-
-    py.on('close', (code) => {
-      // Clean up uploaded temp file
-      try {
-        fs.unlinkSync(inputPath);
-      } catch {}
-
-      if (code !== 0) {
-        console.error('Audio reconstruction script error:', stderrData);
-        res.status(500).json({
-          error: 'Audio reconstruction failed in DSP pipeline.',
-          details: stderrData,
-        });
-        return;
-      }
-
-      try {
-        const result = JSON.parse(stdoutData.trim());
-        result.wavDownloadUrl = `/api/download/audio/${fileId}/wav`;
-        result.mp3DownloadUrl = `/api/download/audio/${fileId}/mp3`;
-        result.originalFileName = req.file?.originalname || 'space_audio';
-        res.json(result);
-      } catch (err: any) {
-        res.status(500).json({
-          error: 'Failed to parse reconstruction telemetry output.',
-          raw: stdoutData,
-        });
-      }
-    });
+    const result = await runAiAudioPipeline(inputPath, RESULTS_DIR, fileId, originalFileName);
+    res.json(result);
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Internal audio processing failure.' });
+    console.error('Audio reconstruction pipeline error:', err);
+    const msg = err?.message || 'Internal audio processing failure.';
+    const isInputErr = /no audio stream|unsupported|invalid|decode|could not/i.test(msg);
+    res.status(isInputErr ? 400 : 500).json({
+      error: isInputErr
+        ? `Unsupported or unreadable audio file: ${msg}`
+        : 'Audio reconstruction failed in the restoration pipeline.',
+      details: msg,
+    });
+  } finally {
+    try {
+      if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
+    } catch {}
   }
 });
 
-// Video reconstruction endpoint
+// Video reconstruction endpoint (Gemini Vision Scene/Damage Analysis + Dense Optical-Flow & Exemplar Inpainting)
 app.post('/api/reconstruct/video', upload.single('video'), async (req: Request, res: Response) => {
   if (!req.file) {
     res.status(400).json({ error: 'No video file uploaded.' });
@@ -109,50 +85,27 @@ app.post('/api/reconstruct/video', upload.single('video'), async (req: Request, 
   }
 
   const inputPath = req.file.path;
+  const originalFileName = req.file.originalname || 'space_video';
   const fileId = `vid_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-  const scriptPath = path.resolve(__dirname, 'scripts/video_restoration.py');
 
   try {
-    const py = spawn('python3', [scriptPath, inputPath, RESULTS_DIR, fileId]);
-    let stdoutData = '';
-    let stderrData = '';
-
-    py.stdout.on('data', (chunk) => {
-      stdoutData += chunk.toString();
-    });
-
-    py.stderr.on('data', (chunk) => {
-      stderrData += chunk.toString();
-    });
-
-    py.on('close', (code) => {
-      try {
-        fs.unlinkSync(inputPath);
-      } catch {}
-
-      if (code !== 0) {
-        console.error('Video reconstruction script error:', stderrData);
-        res.status(500).json({
-          error: 'Video reconstruction failed in temporal inpainting pipeline.',
-          details: stderrData,
-        });
-        return;
-      }
-
-      try {
-        const result = JSON.parse(stdoutData.trim());
-        result.mp4DownloadUrl = `/api/download/video/${fileId}/mp4`;
-        result.originalFileName = req.file?.originalname || 'space_video';
-        res.json(result);
-      } catch (err: any) {
-        res.status(500).json({
-          error: 'Failed to parse video reconstruction telemetry output.',
-          raw: stdoutData,
-        });
-      }
-    });
+    const result = await runAiVideoPipeline(inputPath, RESULTS_DIR, fileId, originalFileName);
+    res.json(result);
   } catch (err: any) {
-    res.status(500).json({ error: err.message || 'Internal video processing failure.' });
+    console.error('Video reconstruction pipeline error:', err);
+    const msg = err?.message || 'Internal video processing failure.';
+    const isInputErr =
+      /no video stream|audio-only|unsupported|invalid|decoded 0|no frames|unreadable|corrupt|does not contain any stream|moov atom|empty/i.test(msg);
+    res.status(isInputErr ? 400 : 500).json({
+      error: isInputErr
+        ? `Unsupported or unreadable video file: ${msg}`
+        : 'Video reconstruction failed in the optical-flow inpainting pipeline.',
+      details: msg,
+    });
+  } finally {
+    try {
+      if (fs.existsSync(inputPath)) fs.unlinkSync(inputPath);
+    } catch {}
   }
 });
 
@@ -172,10 +125,14 @@ app.get('/api/download/audio/:fileId/:format', (req: Request, res: Response) => 
   fs.createReadStream(filePath).pipe(res);
 });
 
-// Video download endpoint
-app.get('/api/download/video/:fileId/mp4', (req: Request, res: Response) => {
-  const { fileId } = req.params;
-  const filePath = path.join(RESULTS_DIR, `${fileId}_reconstructed.mp4`);
+// Video download endpoint (supports reconstructed 'mp4' and scanner 'overlay')
+app.get('/api/download/video/:fileId/:variant', (req: Request, res: Response) => {
+  const { fileId, variant } = req.params;
+  const isOverlay = variant === 'overlay';
+  const filePath = path.join(
+    RESULTS_DIR,
+    isOverlay ? `${fileId}_overlay.mp4` : `${fileId}_reconstructed.mp4`
+  );
 
   if (!fs.existsSync(filePath)) {
     res.status(404).json({ error: 'Requested video file not found or expired.' });
@@ -183,8 +140,10 @@ app.get('/api/download/video/:fileId/mp4', (req: Request, res: Response) => {
   }
 
   res.setHeader('Content-Type', 'video/mp4');
-  res.setHeader('Content-Disposition', 'attachment; filename="reconstructed_space_video.mp4"');
-  fs.createReadStream(filePath).pipe(res);
+  if (!isOverlay) {
+    res.setHeader('Content-Disposition', 'inline; filename="reconstructed_space_video.mp4"');
+  }
+  res.sendFile(filePath);
 });
 
 // Thumbnail download endpoint for scrubber frames

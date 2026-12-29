@@ -5,80 +5,119 @@ interface AudioPlayerWaveformProps {
   label: string;
   blob: Blob;
   highlightColor?: string;
+  /** Optional shared peak scale across original & processed players so removed tones visibly shrink. */
+  sharedMaxAmplitude?: number;
 }
 
 export const AudioPlayerWaveform: React.FC<AudioPlayerWaveformProps> = ({
   label,
   blob,
   highlightColor = '#06b6d4',
+  sharedMaxAmplitude,
 }) => {
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
+  const [decodeError, setDecodeError] = useState<string | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const [waveData, setWaveData] = useState<number[]>([]);
+  const [ownMax, setOwnMax] = useState<number>(1);
 
   useEffect(() => {
+    let cancelled = false;
+    setIsPlaying(false);
+    setCurrentTime(0);
+    setDuration(0);
+    setDecodeError(null);
+
     const url = URL.createObjectURL(blob);
     const audio = new Audio(url);
     audioRef.current = audio;
 
     audio.onloadedmetadata = () => {
-      setDuration(audio.duration || 0);
+      if (!cancelled && Number.isFinite(audio.duration)) {
+        setDuration(audio.duration);
+      }
     };
 
     audio.ontimeupdate = () => {
-      setCurrentTime(audio.currentTime);
+      if (!cancelled) setCurrentTime(audio.currentTime);
     };
 
     audio.onended = () => {
-      setIsPlaying(false);
-      setCurrentTime(0);
+      if (!cancelled) {
+        setIsPlaying(false);
+        setCurrentTime(0);
+      }
     };
 
-    // Decode waveform data for visualizer
+    // Decode waveform peaks directly from the exact Blob's PCM samples
     const decodeWaveform = async () => {
+      let audioCtx: AudioContext | null = null;
       try {
         const arrayBuffer = await blob.arrayBuffer();
-        const audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)();
+        const AudioCtxCtor = window.AudioContext || (window as any).webkitAudioContext;
+        audioCtx = new AudioCtxCtor();
         const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer);
-        const channelData = audioBuffer.getChannelData(0);
+        if (cancelled) return;
 
-        // Subsample into 64 peaks
-        const bars = 64;
-        const step = Math.floor(channelData.length / bars);
-        const peaks: number[] = [];
-
-        for (let b = 0; b < bars; b++) {
-          let max = 0;
-          const start = b * step;
-          for (let i = 0; i < step; i++) {
-            const v = Math.abs(channelData[start + i] || 0);
-            if (v > max) max = v;
-          }
-          peaks.push(Math.max(0.06, max));
+        if (audioBuffer.duration > 0) {
+          setDuration(audioBuffer.duration);
         }
 
+        const numCh = audioBuffer.numberOfChannels;
+        const len = audioBuffer.length;
+        const bars = 120;
+        const step = Math.max(1, Math.floor(len / bars));
+        const peaks: number[] = [];
+        let maxFound = 0;
+
+        const chData: Float32Array[] = [];
+        for (let c = 0; c < numCh; c++) chData.push(audioBuffer.getChannelData(c));
+
+        for (let b = 0; b < bars; b++) {
+          const start = b * step;
+          const end = Math.min(len, start + step);
+          let max = 0;
+          for (let i = start; i < end; i++) {
+            let sum = 0;
+            for (let c = 0; c < numCh; c++) sum += chData[c][i];
+            const v = Math.abs(sum / numCh);
+            if (v > max) max = v;
+          }
+          if (max > maxFound) maxFound = max;
+          peaks.push(max);
+        }
+
+        setOwnMax(maxFound > 1e-5 ? maxFound : 1);
         setWaveData(peaks);
-        audioCtx.close();
-      } catch (err) {
-        console.warn('Could not decode audio buffer for waveform:', err);
+      } catch (err: any) {
+        if (!cancelled) {
+          setDecodeError(err?.message || 'Could not decode waveform.');
+          setWaveData([]);
+        }
+      } finally {
+        if (audioCtx) {
+          audioCtx.close().catch(() => {});
+        }
       }
     };
 
     decodeWaveform();
 
     return () => {
+      cancelled = true;
       audio.pause();
+      audio.src = '';
       URL.revokeObjectURL(url);
     };
   }, [blob]);
 
-  // Draw waveform canvas
+  // Draw waveform canvas using shared peak scale when provided
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas || waveData.length === 0) return;
+    if (!canvas) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
@@ -86,21 +125,26 @@ export const AudioPlayerWaveform: React.FC<AudioPlayerWaveformProps> = ({
     const h = canvas.height;
     ctx.clearRect(0, 0, w, h);
 
+    if (waveData.length === 0) return;
+
+    const scalePeak =
+      sharedMaxAmplitude && sharedMaxAmplitude > 1e-5 ? sharedMaxAmplitude : ownMax;
     const barWidth = w / waveData.length;
     const progress = duration > 0 ? currentTime / duration : 0;
     const activeIndex = Math.floor(progress * waveData.length);
 
-    waveData.forEach((val, idx) => {
-      const barH = val * h * 0.85;
-      const x = idx * barWidth + 1;
+    waveData.forEach((rawVal, idx) => {
+      const normalized = Math.min(1, rawVal / scalePeak);
+      const barH = Math.max(1.5, normalized * h * 0.9);
+      const x = idx * barWidth + 0.5;
       const y = (h - barH) / 2;
 
-      ctx.fillStyle = idx <= activeIndex ? highlightColor : 'rgba(148, 163, 184, 0.25)';
+      ctx.fillStyle = idx <= activeIndex ? highlightColor : 'rgba(148, 163, 184, 0.28)';
       ctx.beginPath();
-      ctx.roundRect(x, y, Math.max(2, barWidth - 2), barH, 1.5);
+      ctx.roundRect(x, y, Math.max(1.5, barWidth - 1.2), barH, 1);
       ctx.fill();
     });
-  }, [waveData, currentTime, duration, highlightColor]);
+  }, [waveData, currentTime, duration, highlightColor, sharedMaxAmplitude, ownMax]);
 
   const togglePlay = () => {
     if (!audioRef.current) return;
@@ -108,11 +152,15 @@ export const AudioPlayerWaveform: React.FC<AudioPlayerWaveformProps> = ({
       audioRef.current.pause();
       setIsPlaying(false);
     } else {
-      audioRef.current.play().then(() => setIsPlaying(true)).catch(() => {});
+      audioRef.current
+        .play()
+        .then(() => setIsPlaying(true))
+        .catch(() => setIsPlaying(false));
     }
   };
 
   const formatTime = (secs: number) => {
+    if (!Number.isFinite(secs) || secs < 0) return '0:00';
     const m = Math.floor(secs / 60);
     const s = Math.floor(secs % 60);
     return `${m}:${s < 10 ? '0' : ''}${s}`;
@@ -129,19 +177,26 @@ export const AudioPlayerWaveform: React.FC<AudioPlayerWaveformProps> = ({
 
       <div className="flex items-center gap-3">
         <button
+          type="button"
           onClick={togglePlay}
           aria-label={`${isPlaying ? 'Pause' : 'Play'} ${label}`}
-          className="w-9 h-9 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-500/30 text-cyan-300 flex items-center justify-center transition-colors shrink-0"
+          className="w-9 h-9 rounded-lg bg-cyan-950/60 hover:bg-cyan-900/60 border border-cyan-500/30 text-cyan-300 flex items-center justify-center transition-colors shrink-0 cursor-pointer"
         >
           {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
         </button>
 
-        <canvas
-          ref={canvasRef}
-          width={240}
-          height={38}
-          className="w-full h-9 rounded bg-black/40"
-        />
+        {decodeError ? (
+          <div className="w-full h-9 rounded bg-rose-950/30 border border-rose-500/30 px-2 flex items-center text-[11px] text-rose-300 truncate">
+            Waveform error: {decodeError}
+          </div>
+        ) : (
+          <canvas
+            ref={canvasRef}
+            width={360}
+            height={44}
+            className="w-full h-11 rounded bg-black/40"
+          />
+        )}
       </div>
     </div>
   );

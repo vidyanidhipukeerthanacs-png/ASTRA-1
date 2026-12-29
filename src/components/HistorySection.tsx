@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Image as ImageIcon,
   Video as VideoIcon,
@@ -26,6 +26,18 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
   onViewReport,
 }) => {
   const [viewingItem, setViewingItem] = useState<HistoryItem | null>(null);
+  const [viewingAudioUrl, setViewingAudioUrl] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (viewingItem?.modality === 'audio' && viewingItem.reconstructedBlob) {
+      const url = URL.createObjectURL(viewingItem.reconstructedBlob);
+      setViewingAudioUrl(url);
+      return () => {
+        URL.revokeObjectURL(url);
+      };
+    }
+    setViewingAudioUrl(null);
+  }, [viewingItem]);
 
   const handleDelete = async (id: string) => {
     try {
@@ -56,6 +68,14 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
 
   const handleDownloadReport = (item: HistoryItem) => {
     const r = item.report;
+    let audioDetails = '';
+    const tr = item.audioToneReport || r.audioToneReport;
+    if (tr) {
+      audioDetails = `\nTone Removal Measurements:\n- ${tr.beepsRemoved > 0 ? `Beeps removed: ${tr.beepsRemoved}` : 'No beeps found.'}\n- Processing time: ${tr.processingTimeMs.toFixed(1)} ms\n- Method: ${tr.methodUsed}\n`;
+      tr.beeps.forEach((b, idx) => {
+        audioDetails += `- Beep ${idx + 1}: ${b.frequencyHz.toFixed(1)} Hz | ${b.startSec.toFixed(1)} s – ${b.endSec.toFixed(1)} s | ${b.beforeDb.toFixed(1)} dB → ${b.afterDb.toFixed(1)} dB\n`;
+      });
+    }
     const reportContent = `# ASTRA Reconstruction Report
 ID: ${r.id}
 Date: ${new Date(r.timestamp).toISOString()}
@@ -63,15 +83,16 @@ File: ${r.fileName} (${r.modality.toUpperCase()})
 Damage: ${r.damageDescription}
 Outcome: ${r.reconstructionSummary}
 Method: ${r.methodUsed}
-Time: ${r.measuredTimeMs} ms
+Time: ${r.measuredTimeMs.toFixed(1)} ms${audioDetails}
 Disclaimer: ${r.disclaimer}
 `;
     const blob = new Blob([reportContent], { type: 'text/markdown;charset=utf-8' });
     const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
+    const url = URL.createObjectURL(blob);
+    a.href = url;
     a.download = `Report_${r.id}.md`;
     a.click();
-    URL.revokeObjectURL(a.href);
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const renderModalityIcon = (modality: string) => {
@@ -223,12 +244,58 @@ Disclaimer: ${r.disclaimer}
                 />
               )}
 
-              {viewingItem.modality === 'audio' && viewingItem.reconstructedBlob && (
-                <audio
-                  src={URL.createObjectURL(viewingItem.reconstructedBlob)}
-                  controls
-                  className="w-full my-4"
-                />
+              {viewingItem.modality === 'audio' && viewingAudioUrl && (
+                <div className="w-full space-y-3 my-2">
+                  <audio
+                    src={viewingAudioUrl}
+                    controls
+                    className="w-full"
+                  />
+                  {(viewingItem.audioToneReport || viewingItem.report.audioToneReport) && (() => {
+                    const tr = (viewingItem.audioToneReport || viewingItem.report.audioToneReport)!;
+                    return (
+                      <div className="p-3 rounded-xl bg-slate-950/70 border border-slate-800 space-y-2 text-xs">
+                        <div className="flex items-center justify-between">
+                          <span className="font-semibold text-slate-200">
+                            {tr.beepsRemoved > 0 ? `Beeps removed: ${tr.beepsRemoved}` : 'No beeps found.'}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                            {tr.processingTimeMs.toFixed(1)} ms
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-mono text-cyan-300/90">
+                          Method: {tr.methodUsed}
+                        </p>
+                        {tr.beeps.length > 0 && (
+                          <div className="overflow-x-auto rounded-lg border border-slate-800">
+                            <table className="w-full text-left text-[11px] font-mono">
+                              <thead className="bg-slate-900 text-slate-400">
+                                <tr>
+                                  <th className="py-1.5 px-2.5">Frequency</th>
+                                  <th className="py-1.5 px-2.5">Time range</th>
+                                  <th className="py-1.5 px-2.5 text-right">Before → After</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-slate-800/70 text-slate-200 tabular-nums">
+                                {tr.beeps.map((b, idx) => (
+                                  <tr key={idx}>
+                                    <td className="py-1.5 px-2.5 text-cyan-300 font-semibold">{b.frequencyHz.toFixed(1)} Hz</td>
+                                    <td className="py-1.5 px-2.5">{b.startSec.toFixed(1)} s – {b.endSec.toFixed(1)} s</td>
+                                    <td className="py-1.5 px-2.5 text-right">
+                                      <span className="text-amber-300">{b.beforeDb.toFixed(1)} dB</span>
+                                      <span className="text-slate-500 mx-1">→</span>
+                                      <span className="text-emerald-300">{b.afterDb.toFixed(1)} dB</span>
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
               )}
 
               {viewingItem.modality === 'text' && viewingItem.reconstructedText && (

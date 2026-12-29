@@ -129,8 +129,9 @@ export function seekVideoFrame(video: HTMLVideoElement, targetTime: number): Pro
 }
 
 /**
- * Robust Spatial Inpainting using 8-directional radial ray casting and inverse-distance interpolation.
- * Guarantees that any size black, white, or blank hole is completely filled with continuous context.
+ * Crisp Onion-Peel Spatial Texture Synthesis (Zero-Blur).
+ * Propagates boundary edges inward layer-by-layer using clean 5x5 patch matching
+ * so missing regions stay sharp instead of turning into a blurry smudge.
  */
 export function inpaintSpatialHole(
   targetData: Uint8ClampedArray,
@@ -138,95 +139,206 @@ export function inpaintSpatialHole(
   width: number,
   height: number
 ): void {
-  const directions = [
-    [0, -1],  // Up
-    [0, 1],   // Down
-    [-1, 0],  // Left
-    [1, 0],   // Right
-    [-1, -1], // Up-Left
-    [1, -1],  // Up-Right
-    [-1, 1],  // Down-Left
-    [1, 1],   // Down-Right
-  ];
+  const totalPixels = width * height;
+  const known = new Uint8Array(totalPixels);
+  const inQueue = new Uint8Array(totalPixels);
+  const queue: number[] = [];
 
+  for (let i = 0; i < totalPixels; i++) {
+    if (mask[i] === 0) known[i] = 1;
+  }
+
+  // Enqueue initial boundary layer adjacent to clean pixels
   for (let y = 0; y < height; y++) {
     for (let x = 0; x < width; x++) {
       const idx = y * width + x;
       if (mask[idx] !== 1) continue;
-
-      let totalWeight = 0;
-      let accumR = 0;
-      let accumG = 0;
-      let accumB = 0;
-
-      // Cast rays outward in 8 directions to sample nearest clean boundary pixels
-      for (const [dx, dy] of directions) {
-        let step = 1;
-        let found = false;
-
-        while (step < 120) {
-          const sx = x + dx * step;
-          const sy = y + dy * step;
-          if (sx < 0 || sx >= width || sy < 0 || sy >= height) break;
-
-          const sIdx = sy * width + sx;
-          if (mask[sIdx] === 0) {
-            const p = sIdx * 4;
-            const dist = Math.sqrt((sx - x) * (sx - x) + (sy - y) * (sy - y));
-            const weight = 1.0 / (dist * dist + 1);
-
-            accumR += targetData[p] * weight;
-            accumG += targetData[p + 1] * weight;
-            accumB += targetData[p + 2] * weight;
-            totalWeight += weight;
-            found = true;
-            break;
-          }
-          step++;
-        }
-
-        if (!found) {
-          // If boundary not found in this direction, continue
-        }
-      }
-
-      const pIdx = idx * 4;
-      if (totalWeight > 0) {
-        targetData[pIdx] = Math.round(accumR / totalWeight);
-        targetData[pIdx + 1] = Math.round(accumG / totalWeight);
-        targetData[pIdx + 2] = Math.round(accumB / totalWeight);
-      } else {
-        // Fallback default space hue (dark midnight navy, not pure 0,0,0)
-        targetData[pIdx] = 12;
-        targetData[pIdx + 1] = 18;
-        targetData[pIdx + 2] = 28;
+      const adj =
+        (x > 0 && known[idx - 1]) ||
+        (x < width - 1 && known[idx + 1]) ||
+        (y > 0 && known[idx - width]) ||
+        (y < height - 1 && known[idx + width]);
+      if (adj) {
+        queue.push(idx);
+        inQueue[idx] = 1;
       }
     }
   }
 
-  // Refinement pass: 4 iterations of Gauss-Seidel smoothing over damaged region for natural blending
-  for (let iter = 0; iter < 4; iter++) {
-    for (let y = 1; y < height - 1; y++) {
-      for (let x = 1; x < width - 1; x++) {
-        const idx = y * width + x;
-        if (mask[idx] === 1) {
-          const p = idx * 4;
-          const u = (idx - width) * 4;
-          const d = (idx + width) * 4;
-          const l = (idx - 1) * 4;
-          const r = (idx + 1) * 4;
+  const origCopy = new Uint8ClampedArray(targetData);
+  const halfPatch = 2; // 5x5 patch
+  const searchRadius = 64;
+  let head = 0;
 
-          targetData[p] = Math.round((targetData[u] + targetData[d] + targetData[l] + targetData[r]) / 4);
-          targetData[p + 1] = Math.round((targetData[u + 1] + targetData[d + 1] + targetData[l + 1] + targetData[r + 1]) / 4);
-          targetData[p + 2] = Math.round((targetData[u + 2] + targetData[d + 2] + targetData[l + 2] + targetData[r + 2]) / 4);
+  // Build global sparse clean patch fallback so large holes never fall back to blur
+  const globalCleanPatches: Array<{ cx: number; cy: number }> = [];
+  const gStride = Math.max(4, Math.floor(Math.min(width, height) / 36));
+  for (let cy = halfPatch; cy <= height - 1 - halfPatch; cy += gStride) {
+    for (let cx = halfPatch; cx <= width - 1 - halfPatch; cx += gStride) {
+      let ok = true;
+      for (let dy = -halfPatch; dy <= halfPatch && ok; dy++) {
+        for (let dx = -halfPatch; dx <= halfPatch; dx++) {
+          if (mask[(cy + dy) * width + (cx + dx)] !== 0) {
+            ok = false;
+            break;
+          }
         }
       }
+      if (ok) globalCleanPatches.push({ cx, cy });
+    }
+  }
+
+  while (head < queue.length) {
+    const idx = queue[head++];
+    if (known[idx]) continue;
+
+    const px = idx % width;
+    const py = Math.floor(idx / width);
+
+    // Search clean undamaged 5x5 patches nearby
+    let bestSsd = Infinity;
+    let bestCx = -1;
+    let bestCy = -1;
+
+    const sy0 = Math.max(halfPatch, py - searchRadius);
+    const sy1 = Math.min(height - 1 - halfPatch, py + searchRadius);
+    const sx0 = Math.max(halfPatch, px - searchRadius);
+    const sx1 = Math.min(width - 1 - halfPatch, px + searchRadius);
+
+    for (let cy = sy0; cy <= sy1; cy += 3) {
+      for (let cx = sx0; cx <= sx1; cx += 3) {
+        if (mask[cy * width + cx] !== 0) continue;
+
+        let cleanPatch = true;
+        let ssd = 0;
+        let validCount = 0;
+
+        for (let dy = -halfPatch; dy <= halfPatch && cleanPatch; dy++) {
+          for (let dx = -halfPatch; dx <= halfPatch; dx++) {
+            const cIdx = (cy + dy) * width + (cx + dx);
+            if (mask[cIdx] !== 0) {
+              cleanPatch = false;
+              break;
+            }
+            const tx = px + dx;
+            const ty = py + dy;
+            if (tx >= 0 && tx < width && ty >= 0 && ty < height) {
+              const tIdx = ty * width + tx;
+              if (known[tIdx]) {
+                const tp = tIdx * 4;
+                const cp = cIdx * 4;
+                const dr = targetData[tp] - origCopy[cp];
+                const dg = targetData[tp + 1] - origCopy[cp + 1];
+                const db = targetData[tp + 2] - origCopy[cp + 2];
+                ssd += dr * dr + dg * dg + db * db;
+                validCount++;
+              }
+            }
+          }
+        }
+
+        if (cleanPatch && validCount >= 4) {
+          const normSsd = ssd / validCount;
+          if (normSsd < bestSsd) {
+            bestSsd = normSsd;
+            bestCx = cx;
+            bestCy = cy;
+          }
+        }
+      }
+    }
+
+    if (bestCx < 0 && globalCleanPatches.length > 0) {
+      for (const gp of globalCleanPatches) {
+        let ssd = 0;
+        let validCount = 0;
+        for (let dy = -halfPatch; dy <= halfPatch; dy++) {
+          for (let dx = -halfPatch; dx <= halfPatch; dx++) {
+            const tx = px + dx;
+            const ty = py + dy;
+            if (tx >= 0 && tx < width && ty >= 0 && ty < height) {
+              const tIdx = ty * width + tx;
+              if (known[tIdx]) {
+                const cp = (gp.cy + dy) * width + (gp.cx + dx);
+                const tp = tIdx * 4;
+                const cOff = cp * 4;
+                const dr = targetData[tp] - origCopy[cOff];
+                const dg = targetData[tp + 1] - origCopy[cOff + 1];
+                const db = targetData[tp + 2] - origCopy[cOff + 2];
+                ssd += dr * dr + dg * dg + db * db;
+                validCount++;
+              }
+            }
+          }
+        }
+        if (validCount >= 4 && ssd / validCount < bestSsd) {
+          bestSsd = ssd / validCount;
+          bestCx = gp.cx;
+          bestCy = gp.cy;
+        }
+      }
+    }
+
+    if (bestCx >= 0) {
+      // Copy coherent 3x3 patch block into unrecovered pixels to preserve sharp structure
+      for (let dy = -1; dy <= 1; dy++) {
+        const ty = py + dy;
+        if (ty < 0 || ty >= height) continue;
+        for (let dx = -1; dx <= 1; dx++) {
+          const tx = px + dx;
+          if (tx < 0 || tx >= width) continue;
+          const tIdx = ty * width + tx;
+          if (!known[tIdx]) {
+            const tp = tIdx * 4;
+            const bestP = ((bestCy + dy) * width + (bestCx + dx)) * 4;
+            targetData[tp] = origCopy[bestP];
+            targetData[tp + 1] = origCopy[bestP + 1];
+            targetData[tp + 2] = origCopy[bestP + 2];
+            known[tIdx] = 1;
+            if (tx > 0 && !known[tIdx - 1] && !inQueue[tIdx - 1]) { queue.push(tIdx - 1); inQueue[tIdx - 1] = 1; }
+            if (tx < width - 1 && !known[tIdx + 1] && !inQueue[tIdx + 1]) { queue.push(tIdx + 1); inQueue[tIdx + 1] = 1; }
+            if (ty > 0 && !known[tIdx - width] && !inQueue[tIdx - width]) { queue.push(tIdx - width); inQueue[tIdx - width] = 1; }
+            if (ty < height - 1 && !known[tIdx + width] && !inQueue[tIdx + width]) { queue.push(tIdx + width); inQueue[tIdx + width] = 1; }
+          }
+        }
+      }
+    } else {
+      // Nearest clean pixel copy (never box-blur!)
+      const pIdx = idx * 4;
+      let nearestIdx = -1;
+      for (let rad = 1; rad <= 48 && nearestIdx < 0; rad++) {
+        for (let dy = -rad; dy <= rad && nearestIdx < 0; dy++) {
+          for (let dx = -rad; dx <= rad && nearestIdx < 0; dx++) {
+            const nx = px + dx;
+            const ny = py + dy;
+            if (nx >= 0 && nx < width && ny >= 0 && ny < height && known[ny * width + nx]) {
+              nearestIdx = ny * width + nx;
+            }
+          }
+        }
+      }
+      if (nearestIdx >= 0) {
+        const np = nearestIdx * 4;
+        targetData[pIdx] = targetData[np];
+        targetData[pIdx + 1] = targetData[np + 1];
+        targetData[pIdx + 2] = targetData[np + 2];
+      } else {
+        targetData[pIdx] = 14;
+        targetData[pIdx + 1] = 20;
+        targetData[pIdx + 2] = 32;
+      }
+      known[idx] = 1;
+      if (px > 0 && !known[idx - 1] && !inQueue[idx - 1]) { queue.push(idx - 1); inQueue[idx - 1] = 1; }
+      if (px < width - 1 && !known[idx + 1] && !inQueue[idx + 1]) { queue.push(idx + 1); inQueue[idx + 1] = 1; }
+      if (py > 0 && !known[idx - width] && !inQueue[idx - width]) { queue.push(idx - width); inQueue[idx - width] = 1; }
+      if (py < height - 1 && !known[idx + width] && !inQueue[idx + width]) { queue.push(idx + width); inQueue[idx + width] = 1; }
     }
   }
 }
 
 /**
  * Estimates translational motion offset (dx, dy) between frame and candidate reference frame
+ * using coarse-to-fine 1px precision search.
  */
 export function estimateMotionOffset(
   currData: Uint8ClampedArray,
@@ -239,45 +351,55 @@ export function estimateMotionOffset(
   let bestDy = 0;
   let minDiff = Infinity;
 
-  // Search range: -8 to +8 pixels
-  for (let dy = -8; dy <= 8; dy += 2) {
-    for (let dx = -8; dx <= 8; dx += 2) {
-      let diffSum = 0;
-      let sampleCount = 0;
+  const y0 = Math.max(0, bb.minY - 12);
+  const y1 = Math.min(height - 1, bb.maxY + 12);
+  const x0 = Math.max(0, bb.minX - 12);
+  const x1 = Math.min(width - 1, bb.maxX + 12);
 
-      const y0 = Math.max(0, bb.minY - 8);
-      const y1 = Math.min(height - 1, bb.maxY + 8);
-      const x0 = Math.max(0, bb.minX - 8);
-      const x1 = Math.min(width - 1, bb.maxX + 8);
+  const evalOffset = (dx: number, dy: number): number => {
+    let diffSum = 0;
+    let sampleCount = 0;
+    for (let y = y0; y <= y1; y += 3) {
+      for (let x = x0; x <= x1; x += 3) {
+        if (x >= bb.minX && x <= bb.maxX && y >= bb.minY && y <= bb.maxY) continue;
+        const rx = x + dx;
+        const ry = y + dy;
+        if (rx < 0 || rx >= width || ry < 0 || ry >= height) continue;
 
-      for (let y = y0; y <= y1; y += 4) {
-        for (let x = x0; x <= x1; x += 4) {
-          // Only evaluate clean boundary context outside damaged bounding box
-          if (x >= bb.minX && x <= bb.maxX && y >= bb.minY && y <= bb.maxY) continue;
-
-          const rx = x + dx;
-          const ry = y + dy;
-          if (rx < 0 || rx >= width || ry < 0 || ry >= height) continue;
-
-          const cIdx = (y * width + x) * 4;
-          const rIdx = (ry * width + rx) * 4;
-
-          const dR = Math.abs(currData[cIdx] - refData[rIdx]);
-          const dG = Math.abs(currData[cIdx + 1] - refData[rIdx + 1]);
-          const dB = Math.abs(currData[cIdx + 2] - refData[rIdx + 2]);
-
-          diffSum += dR + dG + dB;
-          sampleCount++;
-        }
+        const cIdx = (y * width + x) * 4;
+        const rIdx = (ry * width + rx) * 4;
+        diffSum +=
+          Math.abs(currData[cIdx] - refData[rIdx]) +
+          Math.abs(currData[cIdx + 1] - refData[rIdx + 1]) +
+          Math.abs(currData[cIdx + 2] - refData[rIdx + 2]);
+        sampleCount++;
       }
+    }
+    return sampleCount > 0 ? diffSum / sampleCount : Infinity;
+  };
 
-      if (sampleCount > 0) {
-        const avgDiff = diffSum / sampleCount;
-        if (avgDiff < minDiff) {
-          minDiff = avgDiff;
-          bestDx = dx;
-          bestDy = dy;
-        }
+  // Coarse search step 2
+  for (let dy = -14; dy <= 14; dy += 2) {
+    for (let dx = -14; dx <= 14; dx += 2) {
+      const avgDiff = evalOffset(dx, dy);
+      if (avgDiff < minDiff) {
+        minDiff = avgDiff;
+        bestDx = dx;
+        bestDy = dy;
+      }
+    }
+  }
+
+  // Fine 1px refinement around best coarse match
+  const cDx = bestDx;
+  const cDy = bestDy;
+  for (let dy = cDy - 2; dy <= cDy + 2; dy++) {
+    for (let dx = cDx - 2; dx <= cDx + 2; dx++) {
+      const avgDiff = evalOffset(dx, dy);
+      if (avgDiff < minDiff) {
+        minDiff = avgDiff;
+        bestDx = dx;
+        bestDy = dy;
       }
     }
   }
@@ -347,44 +469,59 @@ export function inpaintVideoFramesSequence(
         }
       }
 
-      // First pass: perform spatial inpainting on damaged pixels as solid foundational base
-      // This guarantees no black/blank pixel will ever remain even if temporal alignment has gaps
-      inpaintSpatialHole(currData, mask, width, height);
-
-      // Second pass: if a clean temporal reference frame exists, blend in motion-compensated temporal texture
+      // First pass: check if temporal reference frame covers the hole; otherwise run crisp exemplar spatial synthesis
+      let copiedTemporal = false;
       if (bestRefIndex !== -1) {
         const refData = frames[bestRefIndex];
         const refMask = damageResults[bestRefIndex].mask;
         const { dx, dy } = estimateMotionOffset(origData, refData, bb, width, height);
-        const feathered = createFeatheredMask(mask, width, height, 4);
+        const feathered = createFeatheredMask(mask, width, height, 1.5);
+
+        // First synthesize spatial fallback ONLY if needed for uncovered pixels
+        let needsSpatial = false;
+        for (let y = bb.minY; y <= bb.maxY && !needsSpatial; y++) {
+          for (let x = bb.minX; x <= bb.maxX; x++) {
+            const idx = y * width + x;
+            if (mask[idx] === 1) {
+              const rx = Math.max(0, Math.min(width - 1, x + dx));
+              const ry = Math.max(0, Math.min(height - 1, y + dy));
+              if (refMask[ry * width + rx] !== 0) {
+                needsSpatial = true;
+                break;
+              }
+            }
+          }
+        }
+        if (needsSpatial) {
+          inpaintSpatialHole(currData, mask, width, height);
+        }
 
         for (let y = bb.minY; y <= bb.maxY; y++) {
           for (let x = bb.minX; x <= bb.maxX; x++) {
             const idx = y * width + x;
+            if (mask[idx] !== 1) continue;
             const alpha = feathered[idx];
-            if (alpha > 0) {
-              const rx = Math.max(0, Math.min(width - 1, x + dx));
-              const ry = Math.max(0, Math.min(height - 1, y + dy));
-              const rIdx = (ry * width + rx) * 4;
-              const pIdx = idx * 4;
+            const rx = Math.max(0, Math.min(width - 1, x + dx));
+            const ry = Math.max(0, Math.min(height - 1, y + dy));
+            const rIdx = (ry * width + rx) * 4;
+            const pIdx = idx * 4;
 
-              // Only sample from ref if that specific pixel in ref is NOT damaged
-              const refPixelIsClean = refMask[ry * width + rx] === 0;
-
-              if (refPixelIsClean) {
-                // Blend temporal texture over spatial inpainting foundation
-                const temporalWeight = 0.85 * alpha;
-                currData[pIdx] = Math.round(currData[pIdx] * (1 - temporalWeight) + refData[rIdx] * temporalWeight);
-                currData[pIdx + 1] = Math.round(currData[pIdx + 1] * (1 - temporalWeight) + refData[rIdx + 1] * temporalWeight);
-                currData[pIdx + 2] = Math.round(currData[pIdx + 2] * (1 - temporalWeight) + refData[rIdx + 2] * temporalWeight);
-              }
+            if (refMask[ry * width + rx] === 0) {
+              // Copy crisp 100% sharp temporal pixel inside hole (never blend black origData!)
+              currData[pIdx] = refData[rIdx];
+              currData[pIdx + 1] = refData[rIdx + 1];
+              currData[pIdx + 2] = refData[rIdx + 2];
+              copiedTemporal = true;
             }
           }
         }
       }
 
+      if (!copiedTemporal) {
+        inpaintSpatialHole(currData, mask, width, height);
+      }
+
       // STRICT MANDATORY RULE 1: Preserve 100% of Undamaged Pixels
-      // Any pixel where mask === 0 must remain EXACTLY equal to original
       for (let i = 0; i < width * height; i++) {
         if (mask[i] === 0) {
           const p = i * 4;
@@ -395,20 +532,13 @@ export function inpaintVideoFramesSequence(
         }
       }
 
-      // STRICT MANDATORY RULE 2: Inpainting Verification
-      // Ensure no damaged pixel remains pure black (RGB <= 10) or pure white (RGB >= 250) unless that is the surrounding background
+      // STRICT MANDATORY RULE 2: Ensure no damaged pixel remains stuck at pure 0,0,0 void
       for (let y = bb.minY; y <= bb.maxY; y++) {
         for (let x = bb.minX; x <= bb.maxX; x++) {
           const idx = y * width + x;
           if (mask[idx] === 1) {
             const p = idx * 4;
-            const r = currData[p];
-            const g = currData[p + 1];
-            const b = currData[p + 2];
-
-            // If still stuck at pure 0,0,0
-            if (r <= 5 && g <= 5 && b <= 5) {
-              // Synthesize from nearest clean border
+            if (currData[p] <= 5 && currData[p + 1] <= 5 && currData[p + 2] <= 5) {
               currData[p] = 28;
               currData[p + 1] = 36;
               currData[p + 2] = 52;
@@ -421,44 +551,21 @@ export function inpaintVideoFramesSequence(
     reconstructedFrames.push(currData);
   }
 
-  // Multi-frame Temporal Smoothing: 3-tap temporal filter on repaired pixels across consecutive frames
-  if (totalFrames >= 3) {
-    for (let f = 1; f < totalFrames - 1; f++) {
-      if (damageResults[f].hasDamage && damageResults[f].boundingBox) {
-        const bb = damageResults[f].boundingBox!;
-        const curr = reconstructedFrames[f];
-        const prev = reconstructedFrames[f - 1];
-        const next = reconstructedFrames[f + 1];
-        const mask = damageResults[f].mask;
-
-        for (let y = bb.minY; y <= bb.maxY; y++) {
-          for (let x = bb.minX; x <= bb.maxX; x++) {
-            const idx = y * width + x;
-            if (mask[idx] === 1) {
-              const p = idx * 4;
-              curr[p] = Math.round(0.2 * prev[p] + 0.6 * curr[p] + 0.2 * next[p]);
-              curr[p + 1] = Math.round(0.2 * prev[p + 1] + 0.6 * curr[p + 1] + 0.2 * next[p + 1]);
-              curr[p + 2] = Math.round(0.2 * prev[p + 2] + 0.6 * curr[p + 2] + 0.2 * next[p + 2]);
-            }
-          }
-        }
-      }
-    }
-  }
-
   return reconstructedFrames;
 }
 
 /**
- * Creates a scaled base64 thumbnail URL from pixel buffer
+ * Creates a crisp high-resolution PNG thumbnail URL from pixel buffer (no 160px JPEG blur)
  */
 function createThumbnailUrl(data: Uint8ClampedArray, width: number, height: number): string {
-  const thumbW = 160;
+  const thumbW = Math.min(640, width);
   const thumbH = Math.round((thumbW / width) * height);
   const canvas = document.createElement('canvas');
   canvas.width = thumbW;
   canvas.height = thumbH;
   const ctx = canvas.getContext('2d')!;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   const tempCanvas = document.createElement('canvas');
   tempCanvas.width = width;
@@ -469,7 +576,7 @@ function createThumbnailUrl(data: Uint8ClampedArray, width: number, height: numb
   tempCtx.putImageData(imgData, 0, 0);
 
   ctx.drawImage(tempCanvas, 0, 0, thumbW, thumbH);
-  return canvas.toDataURL('image/jpeg', 0.85);
+  return canvas.toDataURL('image/png');
 }
 
 /**
@@ -483,12 +590,14 @@ function createOverlayThumbnailUrl(
 ): string {
   const width = damage.width;
   const height = damage.height;
-  const thumbW = 160;
+  const thumbW = Math.min(640, width);
   const thumbH = Math.round((thumbW / width) * height);
   const canvas = document.createElement('canvas');
   canvas.width = thumbW;
   canvas.height = thumbH;
   const ctx = canvas.getContext('2d')!;
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   // 1. Draw base frame
   const tempCanvas = document.createElement('canvas');
@@ -515,32 +624,32 @@ function createOverlayThumbnailUrl(
     ctx.fillRect(bx, by, bw, bh);
 
     ctx.strokeStyle = '#ef4444';
-    ctx.lineWidth = 1.5;
+    ctx.lineWidth = 2;
     ctx.strokeRect(bx, by, bw, bh);
 
     ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-    ctx.fillRect(bx, Math.max(0, by - 12), 48, 11);
+    ctx.fillRect(bx, Math.max(0, by - 16), 72, 15);
     ctx.fillStyle = '#f87171';
-    ctx.font = 'bold 8px monospace';
-    ctx.fillText(`${damage.damagedAreaPercent}% DROP`, bx + 2, Math.max(8, by - 3));
+    ctx.font = 'bold 10px monospace';
+    ctx.fillText(`${damage.damagedAreaPercent}% DROP`, bx + 4, Math.max(11, by - 4));
   } else {
     ctx.fillStyle = 'rgba(16, 185, 129, 0.2)';
     ctx.strokeStyle = '#10b981';
-    ctx.lineWidth = 1;
+    ctx.lineWidth = 1.5;
     ctx.strokeRect(2, 2, thumbW - 4, thumbH - 4);
     ctx.fillStyle = '#34d399';
-    ctx.font = 'bold 8px monospace';
-    ctx.fillText('NOMINAL', 6, 12);
+    ctx.font = 'bold 10px monospace';
+    ctx.fillText('NOMINAL', 8, 16);
   }
 
   // Stamp
-  ctx.fillStyle = 'rgba(0, 0, 0, 0.7)';
-  ctx.fillRect(thumbW - 36, thumbH - 12, 34, 10);
+  ctx.fillStyle = 'rgba(0, 0, 0, 0.75)';
+  ctx.fillRect(thumbW - 48, thumbH - 16, 46, 14);
   ctx.fillStyle = '#94a3b8';
-  ctx.font = '7px monospace';
-  ctx.fillText(`F#${frameIdx + 1}`, thumbW - 33, thumbH - 4);
+  ctx.font = '9px monospace';
+  ctx.fillText(`F#${frameIdx + 1}`, thumbW - 42, thumbH - 6);
 
-  return canvas.toDataURL('image/jpeg', 0.85);
+  return canvas.toDataURL('image/png');
 }
 
 /**
@@ -617,13 +726,14 @@ export async function reconstructSpaceVideo(
   onProgress?.(0, 10, 'Initializing video decoding pipeline...');
   const { duration: rawDuration, width: origW, height: origH } = await resolveVideoMetadata(video, videoUrl);
 
-  const maxProcessingDuration = 8.0;
+  const maxProcessingDuration = 10.0;
   const duration = Math.min(rawDuration, maxProcessingDuration);
-  const fps = 8;
-  const totalFrames = Math.max(1, Math.min(64, Math.floor(duration * fps)));
+  const fps = 12;
+  const totalFrames = Math.max(1, Math.min(96, Math.floor(duration * fps)));
 
-  const targetWidth = 512;
-  const targetHeight = Math.round((512 / origW) * origH) || 384;
+  const targetWidth = Math.min(960, origW) - (Math.min(960, origW) % 2);
+  const rawH = Math.round((targetWidth / origW) * origH) || 384;
+  const targetHeight = rawH - (rawH % 2);
 
   const frameCanvas = document.createElement('canvas');
   frameCanvas.width = targetWidth;
@@ -722,7 +832,10 @@ export async function reconstructSpaceVideo(
       : 'video/mp4';
 
   const stream = streamCanvas.captureStream(fps);
-  const recorder = new MediaRecorder(stream, { mimeType });
+  const recorder = new MediaRecorder(stream, {
+    mimeType,
+    videoBitsPerSecond: 6_000_000,
+  });
   const recordedChunks: Blob[] = [];
 
   recorder.ondataavailable = (e) => {
